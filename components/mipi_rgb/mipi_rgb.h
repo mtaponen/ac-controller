@@ -58,12 +58,19 @@ class MipiRgb : public display::Display {
   int get_height_internal() override { return this->height_; }
   void dump_config() override;
   void draw_pixel_at(int x, int y, Color color) override;
+  // bus_busy is true while a transfer may still be using PSRAM. The restart
+  // runs only after that clears, and once more half a second later.
+  void recover_when_quiet(bool bus_busy);
+  // A tap realigns the stream on the next blank. If the bus is busy the
+  // quiet path above does it once the transfer has finished.
+  void recover_on_action(bool bus_busy);
 
   // this will be horribly slow.
  protected:
   void write_to_display_(int x_start, int y_start, int w, int h, const uint8_t *ptr, int x_offset, int y_offset,
                          int x_pad);
   bool check_buffer_();
+  bool restart_dma_(const char *why);
   void dump_pins_(uint8_t start, uint8_t end, const char *name, uint8_t offset);
   void setup_enables_();
   void common_setup_();
@@ -94,6 +101,9 @@ class MipiRgb : public display::Display {
   uint16_t y_high_{0};
 
   esp_lcd_panel_handle_t handle_{};
+  uint8_t repairs_left_{0};
+  uint32_t repair_not_before_ms_{0};
+  uint32_t last_action_repair_ms_{0};
 };
 
 #ifdef USE_SPI

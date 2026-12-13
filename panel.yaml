@@ -2,6 +2,13 @@ esphome:
   name: ac-panel
   friendly_name: AC Panel
   on_boot:
+    # Backlight is already on. The radio's calibration spike is what
+    # browns the header supply out; the factory demo never starts it
+    # this early. 100ms is enough for the rail to settle.
+    - priority: 240
+      then:
+        - delay: 100ms
+        - wifi.enable:
     - priority: -100
       then:
         - script.execute: show_setup_if_needed
@@ -12,6 +19,12 @@ esp32:
   cpu_frequency: 240MHz
   framework:
     type: esp-idf
+    # Leave this off. Restarting the DMA on every blank copies two chunks
+    # during that blank, and with WiFi on the bus the copy runs late. The
+    # picture then shifts and streaks on every frame. Recovery is done
+    # once the bus is quiet instead.
+    sdkconfig_options:
+      CONFIG_LCD_RGB_RESTART_IN_VSYNC: "n"
 
 psram:
   mode: octal
@@ -23,6 +36,9 @@ logger:
   hardware_uart: UART0
 
 wifi:
+  # Started from on_boot after 100ms. Calibration at this point, with
+  # the backlight already up, resets the panel on the header supply.
+  enable_on_boot: false
   # Light sleep between beacons. The radio stays available, and it
   # stops holding the memory bus the whole time the screen is idle.
   power_save_mode: LIGHT
@@ -92,6 +108,11 @@ display:
     update_interval: never
     auto_clear_enabled: false
     setup_priority: 200
+    # The recovery restart copies two 30-line chunks out of PSRAM during
+    # the vertical blank. Pulse 10 + back porch 10 + this front porch is
+    # 130 lines, 5.6 ms at 12 MHz, which covers those copies when the bus
+    # is free. The frame rate falls to about 38 Hz.
+    vsync_front_porch: 110
 
 touchscreen:
   - platform: gt911
@@ -109,8 +130,10 @@ touchscreen:
       mirror_x: true
       mirror_y: true
     # Wake on release so the first tap only restores brightness and does
-    # not also activate a button underneath.
+    # not also activate a button underneath. Every release also realigns
+    # the panel stream, so a shifted picture is corrected by the tap.
     on_release:
+      - lambda: 'id(tft_display).recover_on_action(id(ac).memory_bus_busy());'
       - if:
           condition: lvgl.is_paused
           then:
@@ -1665,6 +1688,12 @@ script:
                       brightness: 100%
 
 interval:
+  # After MelCloud releases the memory bus, restart the panel DMA twice.
+  # A restart during the transfer itself splices the picture and leaves it
+  # that way. A restart once the bus is quiet finishes inside the blank.
+  - interval: 250ms
+    then:
+      - lambda: 'id(tft_display).recover_when_quiet(id(ac).memory_bus_busy());'
   - interval: 500ms
     then:
       - script.execute: show_setup_if_needed

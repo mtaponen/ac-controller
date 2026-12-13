@@ -181,6 +181,49 @@ void MipiRgb::common_setup_() {
   ESP_LOGCONFIG(TAG, "MipiRgb setup complete");
 }
 
+void MipiRgb::recover_when_quiet(bool bus_busy) {
+  if (bus_busy) {
+    this->repairs_left_ = 2;
+    this->repair_not_before_ms_ = 0;
+    return;
+  }
+  if (this->repairs_left_ == 0)
+    return;
+  const uint32_t now = millis();
+  if (this->repair_not_before_ms_ != 0 && static_cast<int32_t>(now - this->repair_not_before_ms_) < 0)
+    return;
+  if (!this->restart_dma_("after the memory bus went quiet"))
+    return;
+  this->repairs_left_--;
+  this->repair_not_before_ms_ = now + 500;
+}
+
+void MipiRgb::recover_on_action(bool bus_busy) {
+  if (bus_busy) {
+    this->repairs_left_ = 2;
+    this->repair_not_before_ms_ = 0;
+    return;
+  }
+  const uint32_t now = millis();
+  if (this->last_action_repair_ms_ != 0 && static_cast<int32_t>(now - this->last_action_repair_ms_) < 300)
+    return;
+  if (!this->restart_dma_("after a touch"))
+    return;
+  this->last_action_repair_ms_ = now;
+}
+
+bool MipiRgb::restart_dma_(const char *why) {
+  if (this->handle_ == nullptr || this->is_failed())
+    return false;
+  const esp_err_t err = esp_lcd_rgb_panel_restart(this->handle_);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Panel DMA restart failed: %s", esp_err_to_name(err));
+    return false;
+  }
+  ESP_LOGI(TAG, "Restarting panel DMA %s", why);
+  return true;
+}
+
 void MipiRgb::update() {
   if (this->is_failed())
     return;

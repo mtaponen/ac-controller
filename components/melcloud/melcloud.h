@@ -2,12 +2,37 @@
 
 #include "esphome/core/component.h"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
 
 namespace esphome {
 namespace melcloud {
+
+// Large MelCloud documents. Ordinary new uses internal RAM, which is already
+// holding Wi-Fi and TLS when the device list arrives, so these bytes live in
+// PSRAM. A failed growth returns false instead of aborting the chip.
+class PsramText {
+ public:
+  PsramText() = default;
+  PsramText(const PsramText &) = delete;
+  PsramText &operator=(const PsramText &) = delete;
+  PsramText(PsramText &&other) noexcept;
+  PsramText &operator=(PsramText &&other) noexcept;
+  ~PsramText();
+
+  bool append(const char *src, size_t length);
+  bool assign(const char *src, size_t length);
+  const char *c_str() const;
+  size_t size() const { return this->size_; }
+
+ private:
+  char *data_{nullptr};
+  size_t size_{0};
+  size_t cap_{0};
+  bool failed_{false};
+};
 
 class MelCloud : public Component {
  public:
@@ -38,6 +63,9 @@ class MelCloud : public Component {
   std::string room_text() const;
   std::string status_text() const;
   bool has_live_state() const;
+  // True during an HTTP call and for 400 ms after it returns, while the
+  // radio and the flash cache may still be holding the memory bus.
+  bool memory_bus_busy() const;
   const char *mode_icon() const;
   uint32_t mode_icon_color() const;
   const char *current_fan_icon() const;
@@ -122,13 +150,14 @@ class MelCloud : public Component {
   };
 
   void load_credentials_();
+  void note_link_active_(bool active);
   void task_loop_();
   static void task_thunk_(void *param);
   bool login_();
   bool list_devices_();
   bool poll_(bool revert_pending);
   bool write_one_();
-  void ingest_state_(const std::string &json, bool from_server);
+  void ingest_state_(const char *json, bool from_server);
   void rebuild_options_();
   void limits_for_(int mode, float *min_value, float *max_value) const;
   void revert_pending_();
@@ -146,7 +175,7 @@ class MelCloud : public Component {
   std::string device_id_;
   std::string building_id_;
   std::string device_name_;
-  std::string last_state_;
+  PsramText last_state_;
 
   Reading confirmed_{};
   Reading shown_{};
@@ -167,6 +196,8 @@ class MelCloud : public Component {
   int vane_v_count_{0};
   Choice vane_v_[8]{};
 
+  std::atomic<bool> link_busy_{false};
+  std::atomic<uint32_t> link_quiet_ms_{0};
   uint32_t next_poll_ms_{0};
   uint32_t next_write_ms_{0};
   uint32_t next_attempt_ms_{0};

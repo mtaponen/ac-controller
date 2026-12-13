@@ -8,6 +8,7 @@
 
 #include <ArduinoJson.h>
 #include <esp_crt_bundle.h>
+#include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -45,26 +46,92 @@ static const int FLAG_VANE_HORIZONTAL = 0x100;
 
 struct HttpResult {
   int status{0};
-  std::string body;
+  PsramText body;
   bool transport_ok{false};
 };
+
+static const uint32_t PSRAM_TEXT = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+
+PsramText::PsramText(PsramText &&other) noexcept { *this = std::move(other); }
+
+PsramText &PsramText::operator=(PsramText &&other) noexcept {
+  if (this != &other) {
+    heap_caps_free(this->data_);
+    this->data_ = other.data_;
+    this->size_ = other.size_;
+    this->cap_ = other.cap_;
+    this->failed_ = other.failed_;
+    other.data_ = nullptr;
+    other.size_ = 0;
+    other.cap_ = 0;
+    other.failed_ = false;
+  }
+  return *this;
+}
+
+PsramText::~PsramText() { heap_caps_free(this->data_); }
+
+bool PsramText::append(const char *src, size_t length) {
+  if (this->failed_ || src == nullptr || length == 0) {
+    return !this->failed_;
+  }
+  if (this->size_ > MAX_BODY || length > MAX_BODY - this->size_) {
+    this->failed_ = true;
+    return false;
+  }
+  const size_t need = this->size_ + length + 1;
+  if (need > this->cap_) {
+    size_t ncap = this->cap_ == 0 ? 4096 : this->cap_;
+    while (ncap < need) {
+      ncap *= 2;
+    }
+    void *grown = heap_caps_realloc(this->data_, ncap, PSRAM_TEXT);
+    if (grown == nullptr) {
+      this->failed_ = true;
+      return false;
+    }
+    this->data_ = static_cast<char *>(grown);
+    this->cap_ = ncap;
+  }
+  memcpy(this->data_ + this->size_, src, length);
+  this->size_ += length;
+  this->data_[this->size_] = '\0';
+  return true;
+}
+
+bool PsramText::assign(const char *src, size_t length) {
+  PsramText fresh;
+  if (src != nullptr && length > 0 && !fresh.append(src, length)) {
+    return false;
+  }
+  *this = std::move(fresh);
+  return true;
+}
+
+const char *PsramText::c_str() const { return this->data_ != nullptr ? this->data_ : ""; }
+
+class PsramJsonAllocator : public ArduinoJson::Allocator {
+ public:
+  void *allocate(size_t size) override { return heap_caps_malloc(size, PSRAM_TEXT); }
+  void deallocate(void *ptr) override { heap_caps_free(ptr); }
+  void *reallocate(void *ptr, size_t new_size) override { return heap_caps_realloc(ptr, new_size, PSRAM_TEXT); }
+};
+
+static PsramJsonAllocator psram_json_allocator;
 
 static esp_err_t http_event(esp_http_client_event_t *event) {
   if (event->event_id != HTTP_EVENT_ON_DATA || event->data_len <= 0 || event->user_data == nullptr) {
     return ESP_OK;
   }
-  auto *out = static_cast<std::string *>(event->user_data);
-  if (out->size() + static_cast<size_t>(event->data_len) > MAX_BODY) {
-    return ESP_OK;
+  auto *out = static_cast<PsramText *>(event->user_data);
+  if (!out->append(static_cast<const char *>(event->data), static_cast<size_t>(event->data_len))) {
+    return ESP_FAIL;
   }
-  out->append(static_cast<const char *>(event->data), static_cast<size_t>(event->data_len));
   return ESP_OK;
 }
 
 static HttpResult http_call(const std::string &url, bool post, const std::string &body, const std::string &token) {
   HttpResult result;
-  std::string response;
-  response.reserve(2048);
 
   esp_http_client_config_t config = {};
   config.url = url.c_str();
@@ -72,7 +139,7 @@ static HttpResult http_call(const std::string &url, bool post, const std::string
   config.timeout_ms = 20000;
   config.crt_bundle_attach = esp_crt_bundle_attach;
   config.event_handler = http_event;
-  config.user_data = &response;
+  config.user_data = &result.body;
   config.buffer_size = 4096;
   config.buffer_size_tx = 2048;
   config.keep_alive_enable = false;
@@ -98,7 +165,6 @@ static HttpResult http_call(const std::string &url, bool post, const std::string
 
   const esp_err_t err = esp_http_client_perform(client);
   result.status = esp_http_client_get_status_code(client);
-  result.body = std::move(response);
   result.transport_ok = err == ESP_OK;
   esp_http_client_cleanup(client);
 
@@ -112,6 +178,26 @@ static HttpResult http_call(const std::string &url, bool post, const std::string
 
 static bool http_ok(const HttpResult &result) {
   return result.transport_ok && result.status >= 200 && result.status < 300;
+}
+
+void MelCloud::note_link_active_(bool active) {
+  if (active) {
+    this->link_busy_.store(true, std::memory_order_release);
+    return;
+  }
+  this->link_quiet_ms_.store(millis(), std::memory_order_release);
+  this->link_busy_.store(false, std::memory_order_release);
+}
+
+bool MelCloud::memory_bus_busy() const {
+  if (this->link_busy_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  const uint32_t quiet = this->link_quiet_ms_.load(std::memory_order_acquire);
+  if (quiet == 0) {
+    return false;
+  }
+  return static_cast<int32_t>(millis() - quiet) < 400;
 }
 
 static float json_number(JsonVariant value, float fallback) {
@@ -300,7 +386,7 @@ void MelCloud::revert_pending_() {
 }
 
 bool MelCloud::login_() {
-  JsonDocument doc;
+  JsonDocument doc(&psram_json_allocator);
   doc["Email"] = this->email_;
   doc["Password"] = this->password_;
   doc["Language"] = 0;
@@ -310,9 +396,11 @@ bool MelCloud::login_() {
   std::string body;
   serializeJson(doc, body);
 
+  this->note_link_active_(true);
   const HttpResult result = http_call(std::string(BASE) + "/Login/ClientLogin", true, body, "");
-  JsonDocument response;
-  const bool parsed = http_ok(result) && deserializeJson(response, result.body) == DeserializationError::Ok;
+  this->note_link_active_(false);
+  JsonDocument response(&psram_json_allocator);
+  const bool parsed = http_ok(result) && deserializeJson(response, result.body.c_str()) == DeserializationError::Ok;
   const char *key = parsed ? response["LoginData"]["ContextKey"].as<const char *>() : nullptr;
   if (key != nullptr && key[0] != '\0') {
     this->token_ = key;
@@ -373,13 +461,16 @@ static void collect_devices(JsonVariant devices, std::vector<JsonObject> *found)
 }
 
 bool MelCloud::list_devices_() {
+  this->note_link_active_(true);
   const HttpResult result = http_call(std::string(BASE) + "/User/ListDevices", false, "", this->token_);
+  this->note_link_active_(false);
   if (result.status == 401) {
     this->token_.clear();
     return false;
   }
-  JsonDocument doc;
-  if (!http_ok(result) || deserializeJson(doc, result.body) != DeserializationError::Ok || !doc.is<JsonArray>()) {
+  JsonDocument doc(&psram_json_allocator);
+  if (!http_ok(result) || deserializeJson(doc, result.body.c_str()) != DeserializationError::Ok ||
+      !doc.is<JsonArray>()) {
     ESP_LOGW(TAG, "Device list unreadable (HTTP %d, %u bytes)", result.status,
              static_cast<unsigned>(result.body.size()));
     this->next_attempt_ms_ = millis() + 15000;
@@ -477,7 +568,9 @@ bool MelCloud::list_devices_() {
 
 bool MelCloud::poll_(bool revert_pending) {
   const std::string url = std::string(BASE) + "/Device/Get?id=" + this->device_id_ + "&buildingID=" + this->building_id_;
+  this->note_link_active_(true);
   const HttpResult result = http_call(url, false, "", this->token_);
+  this->note_link_active_(false);
   if (result.status == 401) {
     this->token_.clear();
     return false;
@@ -493,7 +586,7 @@ bool MelCloud::poll_(bool revert_pending) {
     this->next_poll_ms_ = millis() + POLL_RETRY_MS;
     return false;
   }
-  this->ingest_state_(result.body, true);
+  this->ingest_state_(result.body.c_str(), true);
   const uint32_t now = millis();
   this->next_poll_ms_ = now + POLL_INTERVAL_MS;
   this->last_poll_ok_ms_ = now;
@@ -528,8 +621,8 @@ bool MelCloud::write_one_() {
     return false;
   }
 
-  JsonDocument doc;
-  if (deserializeJson(doc, this->last_state_) != DeserializationError::Ok || !doc.is<JsonObject>()) {
+  JsonDocument doc(&psram_json_allocator);
+  if (deserializeJson(doc, this->last_state_.c_str()) != DeserializationError::Ok || !doc.is<JsonObject>()) {
     ESP_LOGW(TAG, "Cannot write before a valid device state exists");
     std::lock_guard<std::mutex> lock(this->mu_);
     this->revert_pending_();
@@ -556,7 +649,9 @@ bool MelCloud::write_one_() {
   std::string body;
   serializeJson(doc, body);
 
+  this->note_link_active_(true);
   const HttpResult result = http_call(std::string(BASE) + "/Device/SetAta", true, body, this->token_);
+  this->note_link_active_(false);
   if (result.status == 401) {
     this->token_.clear();
     return false;
@@ -570,7 +665,7 @@ bool MelCloud::write_one_() {
     return false;
   }
 
-  this->ingest_state_(result.body, false);
+  this->ingest_state_(result.body.c_str(), false);
   bool more = false;
   uint32_t hold_poll_until = 0;
   {
@@ -611,16 +706,22 @@ bool MelCloud::write_one_() {
   return true;
 }
 
-void MelCloud::ingest_state_(const std::string &json, bool from_server) {
-  JsonDocument doc;
-  if (deserializeJson(doc, json) != DeserializationError::Ok || doc["SetTemperature"].isNull()) {
+void MelCloud::ingest_state_(const char *json, bool from_server) {
+  JsonDocument doc(&psram_json_allocator);
+  if (json == nullptr || deserializeJson(doc, json) != DeserializationError::Ok || doc["SetTemperature"].isNull()) {
     ESP_LOGW(TAG, "State response was not a device document");
     std::lock_guard<std::mutex> lock(this->mu_);
     this->status_ = LinkStatus::OFFLINE;
     this->shown_.online = false;
     return;
   }
-  this->last_state_ = json;
+  if (!this->last_state_.assign(json, strlen(json))) {
+    ESP_LOGW(TAG, "Device state did not fit in PSRAM");
+    std::lock_guard<std::mutex> lock(this->mu_);
+    this->status_ = LinkStatus::OFFLINE;
+    this->shown_.online = false;
+    return;
+  }
   Reading reading;
   reading.has_state = true;
   reading.online = true;
