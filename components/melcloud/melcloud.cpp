@@ -359,7 +359,7 @@ void MelCloud::task_loop_() {
         // unsent edit in place. A success inside the last 10 seconds
         // is already on screen, so another GET is skipped.
         const uint32_t now = millis();
-        if (!this->have_poll_ok_ || now - this->last_poll_ok_ms_ >= MENU_POLL_MIN_MS) {
+        if (!this->have_poll_ok_ || now - this->last_poll_ok_ms_.load() >= MENU_POLL_MIN_MS) {
           this->poll_(false);
         }
       } else if (!write_due && millis() >= this->next_poll_ms_) {
@@ -589,7 +589,7 @@ bool MelCloud::poll_(bool revert_pending) {
   this->ingest_state_(result.body.c_str(), true);
   const uint32_t now = millis();
   this->next_poll_ms_ = now + POLL_INTERVAL_MS;
-  this->last_poll_ok_ms_ = now;
+  this->last_poll_ok_ms_.store(now);
   this->have_poll_ok_ = true;
   return true;
 }

@@ -43,6 +43,7 @@ class MelCloud : public Component {
   bool has_device() const;
   void kick_link();
   void request_refresh();
+  uint32_t last_poll_ok_ms() const { return this->last_poll_ok_ms_.load(); }
 
   void setup() override;
   void loop() override {}
@@ -201,7 +202,7 @@ class MelCloud : public Component {
   uint32_t next_poll_ms_{0};
   uint32_t next_write_ms_{0};
   uint32_t next_attempt_ms_{0};
-  uint32_t last_poll_ok_ms_{0};
+  std::atomic<uint32_t> last_poll_ok_ms_{0};
   bool have_poll_ok_{false};
   bool poll_now_{false};
   bool login_blocked_{false};

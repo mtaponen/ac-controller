@@ -184,6 +184,7 @@ font:
         glyphs: "\U000F0210"
 
 lvgl:
+  id: ui
   displays:
     - tft_display
   touchscreens:
@@ -1893,3 +1894,19 @@ interval:
           hidden: !lambda 'return id(ac).vane_h_count() < 8;'
           state:
             checked: !lambda 'return id(ac).vane_h_selected(7);'
+      # A poll while the picture is frozen has already been copied into
+      # the widgets above. Draw that frame and pause again before the
+      # idle check runs, so the backlight stays at the dim level.
+      - lambda: |-
+          static uint32_t seen_poll_ms = 0;
+          const uint32_t poll_ms = id(ac).last_poll_ok_ms();
+          if (poll_ms == 0 || poll_ms == seen_poll_ms) {
+            return;
+          }
+          seen_poll_ms = poll_ms;
+          if (!id(ui).is_paused()) {
+            return;
+          }
+          id(ui).set_paused(false, false);
+          lv_refr_now(nullptr);
+          id(ui).set_paused(true, false);
